@@ -10,6 +10,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import sys
 import threading
 import time
 import tkinter as tk
@@ -206,6 +207,16 @@ class ScreenRecorderApp(ctk.CTk):
         self.configure(fg_color=COLOR_BG)
         self._app_icon = _create_app_icon()
         self.iconphoto(False, self._app_icon)
+        for ico_candidate in (
+            Path(sys.executable).parent / "LiteRecorder.ico",
+            Path(__file__).resolve().parent / "assets" / "LiteRecorder.ico",
+        ):
+            if ico_candidate.is_file():
+                try:
+                    self.iconbitmap(str(ico_candidate))
+                    break
+                except Exception:
+                    pass
 
         self._settings = self._load_settings()
         self._output_dir = Path(self._settings.get("output_dir", str(DEFAULT_OUTPUT_DIR)))

@@ -24,6 +24,13 @@ python main.py
 ```
 Or double-click `Launch_LiteRecorder.bat` to start without a console window.
 
+### Install as a Windows 11 Desktop App
+Run the installer script to build a standalone `LiteRecorder.exe`, add Start Menu & Desktop shortcuts, and register it in Windows Installed Apps:
+```powershell
+pip install pyinstaller
+.\install_app.ps1
+```
+
 ## Project Structure
 - `main.py` — CustomTkinter dark-mode UI, global hotkey listener, and persistent settings
 - `recorder.py` — FFmpeg capability probing, video capture, clean `q` shutdown, and A/V muxing
