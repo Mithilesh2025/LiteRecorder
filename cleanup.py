@@ -132,3 +132,22 @@ def delete_recording(file_path: Path | str) -> None:
     path = Path(file_path)
     if path.is_file():
         path.unlink()
+
+
+def rename_recording(file_path: Path | str, new_stem: str) -> Path:
+    """Rename a recording stem while keeping its extension and folder."""
+    path = Path(file_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Recording not found: {path}")
+
+    sanitized = "".join(ch for ch in new_stem.strip() if ch not in '<>:"/\\|?*')
+    if not sanitized:
+        raise ValueError("Recording name cannot be empty.")
+
+    target = path.with_name(f"{sanitized}{path.suffix}")
+    if target == path:
+        return path
+    if target.exists():
+        raise FileExistsError(f"A file named '{target.name}' already exists.")
+    path.rename(target)
+    return target

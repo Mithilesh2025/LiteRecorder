@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+import ctypes
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -191,6 +192,43 @@ def _drain_stderr(pipe, buffer: deque[str]) -> None:
             pass
 
 
+def list_capturable_windows() -> list[str]:
+    """Return visible non-empty top-level window titles on Windows."""
+    if os.name != "nt":
+        return []
+    from ctypes import wintypes
+
+    titles: list[str] = []
+    seen: set[str] = set()
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def callback(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        title = buf.value.strip()
+        if title and title != "LiteRecorder" and title not in seen:
+            seen.add(title)
+            titles.append(title)
+        return True
+
+    user32.EnumWindows(enum_proc(callback), 0)
+    titles.sort(key=str.lower)
+    return titles
+
+
 class ScreenRecorder:
     """Manages low-overhead FFmpeg video recording, dual audio capture, and final muxing."""
 
@@ -210,10 +248,17 @@ class ScreenRecorder:
         self._temp_mic_wav: Path | None = None
         self._final_output_path: Path | None = None
         self._active_capture_mode = "gdigrab"
+        self._active_encoder_mode = "h264_nvenc"
+        self._sys_gain = 1.0
+        self._mic_gain = 1.0
 
     @property
     def active_capture_mode(self) -> str:
         return self._active_capture_mode
+
+    @property
+    def active_encoder_mode(self) -> str:
+        return self._active_encoder_mode
 
     def refresh_capabilities(self) -> FFmpegCapabilities:
         self.capabilities = probe_ffmpeg_capabilities()
@@ -252,28 +297,37 @@ class ScreenRecorder:
         preset: QualityPreset,
         use_ddagrab: bool,
         use_nvenc: bool,
+        draw_mouse: bool = True,
+        window_title: str | None = None,
     ) -> list[str]:
         assert self.capabilities.ffmpeg_path is not None
+        mouse_flag = "1" if draw_mouse else "0"
         cmd: list[str] = [
             self.capabilities.ffmpeg_path,
             "-y",
             "-hide_banner",
             "-loglevel",
             "warning",
+            "-threads",
+            "2",
+            "-filter_threads",
+            "1",
         ]
 
-        if use_ddagrab:
+        if use_ddagrab and not window_title:
+            vf_chain = "hwdownload,format=bgra" if use_nvenc else "hwdownload,format=bgra,format=yuv420p"
             cmd.extend(
                 [
                     "-f",
                     "lavfi",
                     "-i",
-                    f"ddagrab=framerate={fps}:draw_mouse=1:allow_fallback=1",
+                    f"ddagrab=framerate={fps}:draw_mouse={mouse_flag}:allow_fallback=1",
                     "-vf",
-                    "hwdownload,format=bgra,format=yuv420p",
+                    vf_chain,
                 ]
             )
         else:
+            grab_target = f"title={window_title}" if window_title else "desktop"
             cmd.extend(
                 [
                     "-f",
@@ -281,21 +335,32 @@ class ScreenRecorder:
                     "-framerate",
                     str(fps),
                     "-draw_mouse",
-                    "1",
+                    mouse_flag,
                     "-i",
-                    "desktop",
-                    "-pix_fmt",
-                    "yuv420p",
+                    grab_target,
                 ]
             )
+            if not use_nvenc:
+                cmd.extend(["-pix_fmt", "yuv420p"])
 
         if use_nvenc:
+            # Low-RAM NVENC settings: keeps BGRA natively, cuts surface pool & lookahead buffers.
             cmd.extend(
                 [
                     "-c:v",
                     "h264_nvenc",
                     "-preset",
                     "p4",
+                    "-rc-lookahead",
+                    "0",
+                    "-surfaces",
+                    "8",
+                    "-bf",
+                    "0",
+                    "-b_ref_mode",
+                    "0",
+                    "-no-scenecut",
+                    "1",
                     "-b:v",
                     preset.bitrate,
                     "-maxrate",
@@ -311,6 +376,8 @@ class ScreenRecorder:
                     "libx264",
                     "-preset",
                     "ultrafast",
+                    "-tune",
+                    "zerolatency",
                     "-b:v",
                     preset.bitrate,
                     "-maxrate",
@@ -330,8 +397,18 @@ class ScreenRecorder:
         preset: QualityPreset,
         use_ddagrab: bool,
         use_nvenc: bool,
+        draw_mouse: bool = True,
+        window_title: str | None = None,
     ) -> subprocess.Popen:
-        cmd = self._build_video_cmd(temp_video, fps, preset, use_ddagrab, use_nvenc)
+        cmd = self._build_video_cmd(
+            temp_video,
+            fps,
+            preset,
+            use_ddagrab,
+            use_nvenc,
+            draw_mouse=draw_mouse,
+            window_title=window_title,
+        )
         logger.info("Starting FFmpeg capture: %s", " ".join(cmd))
         self._stderr_lines.clear()
         proc = subprocess.Popen(
@@ -359,6 +436,11 @@ class ScreenRecorder:
         mic_device: AudioDevice | None = None,
         sys_muted: bool = False,
         mic_muted: bool = False,
+        sys_gain: float = 1.0,
+        mic_gain: float = 1.0,
+        draw_mouse: bool = True,
+        window_title: str | None = None,
+        force_cpu_encoder: bool = False,
     ) -> list[str]:
         """Start recording video and audio simultaneously. Returns any non-fatal warnings."""
         with self._lock:
@@ -377,13 +459,21 @@ class ScreenRecorder:
             self._temp_video_path = out_dir / f"{TEMP_PREFIX}{stamp}_video.mp4"
             self._temp_sys_wav = out_dir / f"{TEMP_PREFIX}{stamp}_sys.wav"
             self._temp_mic_wav = out_dir / f"{TEMP_PREFIX}{stamp}_mic.wav"
+            self._sys_gain = max(0.1, min(3.0, float(sys_gain)))
+            self._mic_gain = max(0.1, min(3.0, float(mic_gain)))
 
             preset = QUALITY_PRESETS.get(quality_name, QUALITY_PRESETS["Medium 7Mbps"])
-            use_dda = self.capabilities.has_ddagrab
-            use_nvenc = self.capabilities.has_nvenc
+            use_dda = self.capabilities.has_ddagrab and not bool(window_title)
+            use_nvenc = self.capabilities.has_nvenc and not force_cpu_encoder
 
             proc = self._spawn_ffmpeg_video(
-                self._temp_video_path, fps, preset, use_dda, use_nvenc
+                self._temp_video_path,
+                fps,
+                preset,
+                use_dda,
+                use_nvenc,
+                draw_mouse=draw_mouse,
+                window_title=window_title,
             )
             # Briefly verify FFmpeg did not immediately exit due to ddagrab/session issues.
             time.sleep(0.35)
@@ -391,7 +481,13 @@ class ScreenRecorder:
                 logger.warning("ddagrab exited early (%s); falling back to gdigrab.", proc.returncode)
                 use_dda = False
                 proc = self._spawn_ffmpeg_video(
-                    self._temp_video_path, fps, preset, False, use_nvenc
+                    self._temp_video_path,
+                    fps,
+                    preset,
+                    False,
+                    use_nvenc,
+                    draw_mouse=draw_mouse,
+                    window_title=window_title,
                 )
                 time.sleep(0.35)
 
@@ -402,6 +498,7 @@ class ScreenRecorder:
 
             self._proc = proc
             self._active_capture_mode = "ddagrab" if use_dda else "gdigrab"
+            self._active_encoder_mode = "h264_nvenc" if use_nvenc else "libx264"
             self._start_time = time.perf_counter()
 
             warnings = self._audio.start(
@@ -482,8 +579,8 @@ class ScreenRecorder:
                     str(mic_wav),
                     "-filter_complex",
                     (
-                        "[1:a]aresample=48000,aformat=channel_layouts=stereo[a1];"
-                        "[2:a]aresample=48000,aformat=channel_layouts=stereo[a2];"
+                        f"[1:a]aresample=48000,aformat=channel_layouts=stereo,volume={self._sys_gain:.2f}[a1];"
+                        f"[2:a]aresample=48000,aformat=channel_layouts=stereo,volume={self._mic_gain:.2f}[a2];"
                         "[a1][a2]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]"
                     ),
                     "-map",
@@ -494,13 +591,14 @@ class ScreenRecorder:
             )
         else:
             single_wav = sys_wav if has_sys else mic_wav
+            single_gain = self._sys_gain if has_sys else self._mic_gain
             assert single_wav is not None
             cmd.extend(
                 [
                     "-i",
                     str(single_wav),
                     "-filter_complex",
-                    "[1:a]aresample=48000,aformat=channel_layouts=stereo[aout]",
+                    f"[1:a]aresample=48000,aformat=channel_layouts=stereo,volume={single_gain:.2f}[aout]",
                     "-map",
                     "0:v",
                     "-map",
@@ -573,3 +671,66 @@ class ScreenRecorder:
         finally:
             with self._lock:
                 self.state = RecorderState.IDLE
+
+    def take_screenshot(
+        self,
+        output_dir: Path | str,
+        draw_mouse: bool = True,
+        window_title: str | None = None,
+    ) -> Path:
+        """Capture an instant single-frame PNG screenshot using zero idle memory."""
+        if not self.capabilities.is_available or self.capabilities.ffmpeg_path is None:
+            raise RuntimeError("FFmpeg is not installed or could not be found.")
+
+        out_dir = Path(output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        out_path = out_dir / f"Screenshot_{stamp}.png"
+        mouse_flag = "1" if draw_mouse else "0"
+
+        if self.capabilities.has_ddagrab and not window_title:
+            cmd = [
+                self.capabilities.ffmpeg_path,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                f"ddagrab=framerate=30:draw_mouse={mouse_flag}:allow_fallback=1",
+                "-frames:v",
+                "1",
+                "-vf",
+                "hwdownload,format=bgra",
+                str(out_path),
+            ]
+        else:
+            target = f"title={window_title}" if window_title else "desktop"
+            cmd = [
+                self.capabilities.ffmpeg_path,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "gdigrab",
+                "-draw_mouse",
+                mouse_flag,
+                "-i",
+                target,
+                "-frames:v",
+                "1",
+                str(out_path),
+            ]
+
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=_NO_WINDOW,
+        )
+        if proc.returncode != 0 or not out_path.exists():
+            raise RuntimeError(f"Screenshot failed:\n{proc.stderr.strip()}")
+        return out_path
