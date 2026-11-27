@@ -29,6 +29,7 @@ from cleanup import (
 )
 from recorder import (
     QUALITY_PRESETS,
+    CaptureEngine,
     FFmpegCapabilities,
     RecorderState,
     ScreenRecorder,
@@ -536,6 +537,7 @@ class ScreenRecorderApp(ctk.CTk):
             fg_color=COLOR_CARD_ALT,
             button_color="#283144",
             height=28,
+            command=lambda _: self._update_telemetry_sidebar(),
         )
         self._source_menu.grid(row=0, column=1, sticky="ew", padx=(0, 6), pady=10)
 
@@ -1048,12 +1050,23 @@ class ScreenRecorderApp(ctk.CTk):
             self._snap_btn.configure(state="disabled")
         else:
             force_cpu = self._encoder_mode_var.get().startswith("Low-RAM")
-            enc = "x264 Low-RAM" if (force_cpu or not caps.has_nvenc) else "NVENC GPU"
-            cap = "DXGI" if caps.has_ddagrab else "GDI"
-            self._side_enc_label.configure(
-                text=f"Mode: {enc} • {cap}",
-                text_color=COLOR_SUCCESS if (caps.has_nvenc and not force_cpu) else COLOR_TEXT_DIM,
+            win_title = self._window_map.get(self._source_var.get()) if hasattr(self, "_source_var") else None
+
+            if self._recorder.state == RecorderState.RECORDING:
+                engine = self._recorder.active_engine
+            elif win_title:
+                engine = CaptureEngine.GDI_FALLBACK
+            elif force_cpu or not caps.has_nvenc:
+                engine = CaptureEngine.DDA_CPU if caps.has_ddagrab else CaptureEngine.GDI_FALLBACK
+            else:
+                engine = caps.preferred_engine
+
+            color = (
+                COLOR_SUCCESS
+                if engine in (CaptureEngine.GPU_ZERO_COPY, CaptureEngine.DDA_NVENC)
+                else COLOR_TEXT_DIM
             )
+            self._side_enc_label.configure(text=f"Engine: {engine.value}", text_color=color)
             if self._recorder.state == RecorderState.IDLE:
                 self._record_btn.configure(state="normal")
                 self._snap_btn.configure(state="normal")
@@ -1216,13 +1229,14 @@ class ScreenRecorderApp(ctk.CTk):
         self._last_bytes = 0
         self._last_byte_time = time.perf_counter()
         self._update_status_badge(RecorderState.RECORDING)
+        self._update_telemetry_sidebar()
         self._record_btn.configure(
             text="■  Stop Recording",
             fg_color="#334155",
             hover_color="#475569",
         )
         mode_info = (
-            f"Recording ({self._recorder.active_capture_mode} + {self._recorder.active_encoder_mode})"
+            f"Recording • Engine: {self._recorder.active_engine.value} ({self._recorder.active_encoder_mode})"
         )
         if warnings:
             mode_info = f"{mode_info} | Warning: {'; '.join(warnings)}"

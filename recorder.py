@@ -44,11 +44,20 @@ QUALITY_PRESETS: dict[str, QualityPreset] = {
 }
 
 
+class CaptureEngine(str, Enum):
+    GPU_ZERO_COPY = "GPU Zero-Copy"
+    DDA_NVENC = "DDA + NVENC"
+    DDA_CPU = "DDA + x264"
+    GDI_FALLBACK = "GDI Fallback"
+
+
 @dataclass(frozen=True)
 class FFmpegCapabilities:
     ffmpeg_path: str | None
     has_nvenc: bool
     has_ddagrab: bool
+    has_gpu_zero_copy: bool = False
+    preferred_engine: CaptureEngine = CaptureEngine.GDI_FALLBACK
     version_line: str = ""
 
     @property
@@ -137,6 +146,10 @@ def probe_ffmpeg_capabilities(ffmpeg_path: str | None = None) -> FFmpegCapabilit
             "h264_nvenc",
             "-preset",
             "p4",
+            "-tune",
+            "hq",
+            "-rc",
+            "vbr",
             "-f",
             "null",
             "-",
@@ -145,33 +158,81 @@ def probe_ffmpeg_capabilities(ffmpeg_path: str | None = None) -> FFmpegCapabilit
     )
     has_nvenc = nvenc_rc == 0
 
-    # Verify ddagrab filter is compiled and captures on the primary desktop.
-    dda_rc, _, _ = _run_probe(
-        [
-            exe,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "ddagrab=framerate=30:draw_mouse=1:allow_fallback=1",
-            "-frames:v",
-            "2",
-            "-vf",
-            "hwdownload,format=bgra",
-            "-f",
-            "null",
-            "-",
-        ],
-        timeout=8.0,
-    )
-    has_ddagrab = dda_rc == 0
+    # Mode 1 Probe: Pure GPU Zero-Copy (ddagrab D3D11 -> h264_nvenc without hwdownload).
+    has_gpu_zero_copy = False
+    if has_nvenc:
+        zc_rc, _, _ = _run_probe(
+            [
+                exe,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-init_hw_device",
+                "d3d11va=dx11",
+                "-filter_hw_device",
+                "dx11",
+                "-filter_complex",
+                "ddagrab=0:framerate=30:draw_mouse=1:allow_fallback=1[v]",
+                "-map",
+                "[v]",
+                "-frames:v",
+                "2",
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p4",
+                "-tune",
+                "hq",
+                "-rc",
+                "vbr",
+                "-f",
+                "null",
+                "-",
+            ],
+            timeout=8.0,
+        )
+        has_gpu_zero_copy = zc_rc == 0
+
+    # Mode 2 Probe: DDA + hwdownload (handles dual-GPU laptops cleanly).
+    has_ddagrab = has_gpu_zero_copy
+    if not has_ddagrab:
+        dda_rc, _, _ = _run_probe(
+            [
+                exe,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "ddagrab=0:framerate=30:draw_mouse=1:allow_fallback=1",
+                "-frames:v",
+                "2",
+                "-vf",
+                "hwdownload,format=bgra",
+                "-f",
+                "null",
+                "-",
+            ],
+            timeout=8.0,
+        )
+        has_ddagrab = dda_rc == 0
+
+    if has_gpu_zero_copy:
+        preferred_engine = CaptureEngine.GPU_ZERO_COPY
+    elif has_ddagrab and has_nvenc:
+        preferred_engine = CaptureEngine.DDA_NVENC
+    elif has_ddagrab:
+        preferred_engine = CaptureEngine.DDA_CPU
+    else:
+        preferred_engine = CaptureEngine.GDI_FALLBACK
 
     return FFmpegCapabilities(
         ffmpeg_path=exe,
         has_nvenc=has_nvenc,
         has_ddagrab=has_ddagrab,
+        has_gpu_zero_copy=has_gpu_zero_copy,
+        preferred_engine=preferred_engine,
         version_line=version_line,
     )
 
@@ -249,6 +310,7 @@ class ScreenRecorder:
         self._final_output_path: Path | None = None
         self._active_capture_mode = "gdigrab"
         self._active_encoder_mode = "h264_nvenc"
+        self._active_engine: CaptureEngine = self.capabilities.preferred_engine
         self._sys_gain = 1.0
         self._mic_gain = 1.0
 
@@ -259,6 +321,10 @@ class ScreenRecorder:
     @property
     def active_encoder_mode(self) -> str:
         return self._active_encoder_mode
+
+    @property
+    def active_engine(self) -> CaptureEngine:
+        return self._active_engine
 
     def refresh_capabilities(self) -> FFmpegCapabilities:
         self.capabilities = probe_ffmpeg_capabilities()
@@ -295,7 +361,7 @@ class ScreenRecorder:
         output_path: Path,
         fps: int,
         preset: QualityPreset,
-        use_ddagrab: bool,
+        engine: CaptureEngine,
         use_nvenc: bool,
         draw_mouse: bool = True,
         window_title: str | None = None,
@@ -314,19 +380,35 @@ class ScreenRecorder:
             "1",
         ]
 
-        if use_ddagrab and not window_title:
+        if engine == CaptureEngine.GPU_ZERO_COPY and use_nvenc and not window_title:
+            # Mode 1: Pure GPU Zero-Copy (ddagrab D3D11 -> h264_nvenc without hwdownload).
+            cmd.extend(
+                [
+                    "-init_hw_device",
+                    "d3d11va=dx11",
+                    "-filter_hw_device",
+                    "dx11",
+                    "-filter_complex",
+                    f"ddagrab=0:framerate={fps}:draw_mouse={mouse_flag}:allow_fallback=1[vout]",
+                    "-map",
+                    "[vout]",
+                ]
+            )
+        elif engine in (CaptureEngine.DDA_NVENC, CaptureEngine.DDA_CPU) and not window_title:
+            # Mode 2: DDA + hwdownload (supports cross-adapter dual-GPU laptops and x264).
             vf_chain = "hwdownload,format=bgra" if use_nvenc else "hwdownload,format=bgra,format=yuv420p"
             cmd.extend(
                 [
                     "-f",
                     "lavfi",
                     "-i",
-                    f"ddagrab=framerate={fps}:draw_mouse={mouse_flag}:allow_fallback=1",
+                    f"ddagrab=0:framerate={fps}:draw_mouse={mouse_flag}:allow_fallback=1",
                     "-vf",
                     vf_chain,
                 ]
             )
         else:
+            # Mode 3: GDI Fallback (or explicit Window Capture).
             grab_target = f"title={window_title}" if window_title else "desktop"
             cmd.extend(
                 [
@@ -344,13 +426,17 @@ class ScreenRecorder:
                 cmd.extend(["-pix_fmt", "yuv420p"])
 
         if use_nvenc:
-            # Low-RAM NVENC settings: keeps BGRA natively, cuts surface pool & lookahead buffers.
+            # -tune hq preserves crisp detail at 7 Mbps; -rc vbr + minimal surface/lookahead buffers.
             cmd.extend(
                 [
                     "-c:v",
                     "h264_nvenc",
                     "-preset",
                     "p4",
+                    "-tune",
+                    "hq",
+                    "-rc",
+                    "vbr",
                     "-rc-lookahead",
                     "0",
                     "-surfaces",
@@ -395,7 +481,7 @@ class ScreenRecorder:
         temp_video: Path,
         fps: int,
         preset: QualityPreset,
-        use_ddagrab: bool,
+        engine: CaptureEngine,
         use_nvenc: bool,
         draw_mouse: bool = True,
         window_title: str | None = None,
@@ -404,12 +490,12 @@ class ScreenRecorder:
             temp_video,
             fps,
             preset,
-            use_ddagrab,
+            engine,
             use_nvenc,
             draw_mouse=draw_mouse,
             window_title=window_title,
         )
-        logger.info("Starting FFmpeg capture: %s", " ".join(cmd))
+        logger.info("Starting FFmpeg (%s): %s", engine.value, " ".join(cmd))
         self._stderr_lines.clear()
         proc = subprocess.Popen(
             cmd,
@@ -426,6 +512,28 @@ class ScreenRecorder:
         )
         self._stderr_thread.start()
         return proc
+
+    def _build_engine_chain(
+        self, use_nvenc: bool, window_title: str | None
+    ) -> list[CaptureEngine]:
+        """Return ordered fallback chain: Mode 1 -> Mode 2 -> Mode 3."""
+        if window_title:
+            return [CaptureEngine.GDI_FALLBACK]
+
+        if not use_nvenc:
+            chain: list[CaptureEngine] = []
+            if self.capabilities.has_ddagrab:
+                chain.append(CaptureEngine.DDA_CPU)
+            chain.append(CaptureEngine.GDI_FALLBACK)
+            return chain
+
+        chain = []
+        if self.capabilities.has_gpu_zero_copy:
+            chain.append(CaptureEngine.GPU_ZERO_COPY)
+        if self.capabilities.has_ddagrab:
+            chain.append(CaptureEngine.DDA_NVENC)
+        chain.append(CaptureEngine.GDI_FALLBACK)
+        return chain
 
     def start(
         self,
@@ -463,41 +571,44 @@ class ScreenRecorder:
             self._mic_gain = max(0.1, min(3.0, float(mic_gain)))
 
             preset = QUALITY_PRESETS.get(quality_name, QUALITY_PRESETS["Medium 7Mbps"])
-            use_dda = self.capabilities.has_ddagrab and not bool(window_title)
             use_nvenc = self.capabilities.has_nvenc and not force_cpu_encoder
+            engine_chain = self._build_engine_chain(use_nvenc, window_title)
 
-            proc = self._spawn_ffmpeg_video(
-                self._temp_video_path,
-                fps,
-                preset,
-                use_dda,
-                use_nvenc,
-                draw_mouse=draw_mouse,
-                window_title=window_title,
-            )
-            # Briefly verify FFmpeg did not immediately exit due to ddagrab/session issues.
-            time.sleep(0.35)
-            if proc.poll() is not None and use_dda:
-                logger.warning("ddagrab exited early (%s); falling back to gdigrab.", proc.returncode)
-                use_dda = False
+            proc: subprocess.Popen | None = None
+            chosen_engine = engine_chain[-1]
+            for idx, engine in enumerate(engine_chain):
                 proc = self._spawn_ffmpeg_video(
                     self._temp_video_path,
                     fps,
                     preset,
-                    False,
+                    engine,
                     use_nvenc,
                     draw_mouse=draw_mouse,
                     window_title=window_title,
                 )
                 time.sleep(0.35)
+                if proc.poll() is None:
+                    chosen_engine = engine
+                    break
+                logger.warning(
+                    "Pipeline %s exited early (%s); %s",
+                    engine.value,
+                    proc.returncode,
+                    "trying next fallback." if idx + 1 < len(engine_chain) else "no fallbacks left.",
+                )
 
-            if proc.poll() is not None:
-                err_tail = "\n".join(self._stderr_lines) or f"Exit code {proc.returncode}"
+            if proc is None or proc.poll() is not None:
+                err_tail = "\n".join(self._stderr_lines) or (
+                    f"Exit code {proc.returncode}" if proc is not None else "Unknown error"
+                )
                 self._cleanup_temp_files()
                 raise RuntimeError(f"FFmpeg failed to start recording:\n{err_tail}")
 
             self._proc = proc
-            self._active_capture_mode = "ddagrab" if use_dda else "gdigrab"
+            self._active_engine = chosen_engine
+            self._active_capture_mode = (
+                "gdigrab" if chosen_engine == CaptureEngine.GDI_FALLBACK else "ddagrab"
+            )
             self._active_encoder_mode = "h264_nvenc" if use_nvenc else "libx264"
             self._start_time = time.perf_counter()
 
