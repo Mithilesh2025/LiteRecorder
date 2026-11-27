@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Recordings & temp media
+Recordings/
+*.mp4
+*.mkv
+*.wav
+._rec_tmp_*
+
+# Local settings & logs
+settings.json
+*.log
+.DS_Store
+Thumbs.db
