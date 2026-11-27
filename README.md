@@ -1,6 +1,6 @@
 # LiteRecorder
 
-A lightweight, low-RAM Windows 11 screen and dual-audio recorder built with Python, CustomTkinter, FFmpeg, and PyAudioWPatch — designed for gaming (e.g., F1 league racing) and general desktop recording.
+A lightweight, low-RAM Windows 11 screen and dual-audio recorder built with Python, CustomTkinter, FFmpeg, and PyAudioWPatch — designed for gaming and general desktop recording.
 
 ## Download (Windows 11 / 10)
 - **[Download LiteRecorder.exe (Latest Release)](https://github.com/Mithilesh2025/LiteRecorder/releases/latest/download/LiteRecorder.exe)**
